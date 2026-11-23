@@ -9,6 +9,9 @@
 - 📝 **购物清单** - 自动计算缺少的食材并生成清单
 - 👨‍🍳 **详细做法** - 提供完整的烹饪步骤
 - 🤖 **AI 助手** - 大模型自然语言对话，流式逐字输出，历史会话持久化（刷新不丢）
+- 🧠 **长期记忆** - 跨会话记住忌口/偏好，可查看可清空
+- 🛡️ **可信可控** - Prompt 注入防护、危险操作人工批准（Human-in-the-loop）、token 预算熔断
+- 📈 **调用追踪** - 每次对话的完整轨迹（工具链/轮次/token/耗时），可选上报 Langfuse
 
 ## 运行方式
 
@@ -38,7 +41,7 @@ python cli.py
 
 ### 方式三：AI 助手（Agent + 大模型）
 
-通过 OpenAI 兼容接口接入大模型（默认小米 MiMo，也可换 DeepSeek / 通义 / Kimi 等），使用 Function Calling 让模型自主调用查菜谱、看做法、生成购物清单三个工具：
+通过 OpenAI 兼容接口接入大模型（默认小米 MiMo，也可换 DeepSeek / 通义 / Kimi 等），使用 Function Calling 让模型自主调用查菜谱、看做法、生成购物清单、管理记忆、语义检索共六个工具：
 
 ```bash
 pip install -r requirements.txt
@@ -56,9 +59,14 @@ streamlit run app.py
 LLM_API_KEY=你的APIKey
 LLM_BASE_URL=https://api.xiaomimimo.com/v1   # 默认小米 MiMo，可换其他兼容接口
 LLM_MODEL=mimo-v2.6-flash                    # 可换其他模型名
+LLM_TOKEN_BUDGET=50000                       # 可选：单次任务 token 熔断上限，0=不限
+LLM_HISTORY_TOKENS=3000                      # 可选：历史超过该估算 token 就压缩成摘要
+EMBEDDING_MODEL=text-embedding-3-small       # 可选：填了才启用语义检索（RAG）
+EMBEDDING_BASE_URL=...                       # 可选：embedding 接口，默认复用 LLM_BASE_URL
+EMBEDDING_API_KEY=...                        # 可选：默认复用 LLM_API_KEY
 ```
 
-启动后在侧边栏选择「🤖 AI 助手」，即可自然语言对话，例如：
+启动后在侧边栏选择「⚙️ AI 助手」，即可自然语言对话，例如：
 
 - 「我有鸡蛋和番茄，能做什么？」
 - 「宫保鸡丁怎么做？」
@@ -75,10 +83,14 @@ LLM_MODEL=mimo-v2.6-flash                    # 可换其他模型名
 |------|------|
 | `core.py` | 数据加载与匹配逻辑（Web / Agent 共用），用量合并 |
 | `recipe_store.py` | 菜谱存储层：SQLite 主库 + 种子 JSON 导入 + Pydantic 校验 |
-| `agent.py` | LLM 客户端、工具定义、Function Calling 主循环（流式输出 + Pydantic 入参校验） |
+| `agent.py` | LLM 主循环：流式 + 入参校验 + 上下文压缩 + token 熔断 + HITL 审批 + 注入防护 |
 | `llm_utils.py` | 调用基础设施：指数退避重试、错误分类、结构化日志（写 `logs/agent.log`） |
+| `trace_store.py` | 结构化追踪：每次调用写 `logs/traces.jsonl`，可选上报 Langfuse |
 | `chat_store.py` | 会话持久化：SQLite 存对话历史（`data/chat.db`，刷新不丢） |
-| `app.py` | Streamlit 界面，含「🤖 AI 助手」聊天页 |
+| `memory_store.py` | 长期记忆：跨会话记住用户偏好（`data/memory.db`，AI 页面可查看/清空） |
+| `embed_store.py` | 语义检索：菜谱 embedding 构建与余弦相似度搜索（`data/embeddings.db`） |
+| `mcp_server.py` | MCP Server：把工具暴露为标准 Model Context Protocol 服务 |
+| `app.py` | Streamlit 界面：AI 聊天页 + 调用追踪页 |
 
 
 ## 使用示例
@@ -185,6 +197,78 @@ python scripts/import_recipes.py --stats            # 查看库内统计
 ```
 
 校验规则：分类限 `家常菜/川菜/素菜/海鲜/凉菜/汤类/主食`，难度限 `简单/中等/较难`，必须有主料和步骤；新食材记得补进 `ingredient_categories`（否则购物清单归入"其他"）。食材写法兼容旧的纯字符串 `["番茄"]`。
+
+## Eval 测试
+
+`eval/cases.json` 内置 20 条标准测试用例（食材搜索 / 口味筛选 / 菜谱详情 / 购物清单 / 多步组合 / 闲聊边界），每条含三类断言：**工具是否被调用**、**工具参数是否正确**、**回答是否包含关键词**。
+
+```bash
+python eval/run_eval.py                 # 真实 API 跑全量（读 .env，花 token）
+python eval/run_eval.py --mock          # 启发式模拟模型，免费验证框架
+python eval/run_eval.py --judge         # 追加 LLM-as-Judge：给回答质量打 1-5 分
+python eval/run_eval.py --filter search # 只跑匹配的用例
+python eval/run_eval.py --fail-under 0.8  # 通过率 <80% 退出码 1（可接 CI）
+```
+
+**何时运行**：改 system prompt、换模型、加工具之后各跑一次，对比 `eval/report.json`（含通过率、工具/参数/回答三类分项、token 消耗、每条用例的失败原因）。用例格式见 `cases.json` 顶部 `_doc` 字段。
+
+## Docker 部署
+
+```bash
+# 方式一：Docker（本地/服务器）
+docker compose up -d          # 构建镜像 + 启动，访问 http://localhost:8501
+docker compose logs -f        # 看日志
+docker compose down           # 停止（data/ logs/ 挂载在宿主，不丢数据）
+
+# 方式二：Streamlit Community Cloud（免费托管，需 GitHub 仓库）
+# 1. 推送本仓库到 GitHub
+# 2. share.streamlit.io 连接仓库，Main file path: app.py
+# 3. Advanced settings → Secrets 里粘贴 .env 内容（不要用代码里的 .env）
+```
+
+安全设计：**`.env` 不进镜像**（`.dockerignore` 排除，运行时由 compose 的 `env_file` 注入）；`data/`、`logs/` 挂载宿主卷，容器重建不丢数据。
+注意：Streamlit Cloud 的磁盘是临时的，重启后 `data/` 会重置（demo 够用，持久数据建议 Docker 自托管）。
+
+## MCP Server
+
+把 5 个工具暴露为标准 **Model Context Protocol** 服务，任何支持 MCP 的客户端（Claude Desktop 等）都能挂载——工具与 Agent 解耦，一次实现处处复用：
+
+```bash
+pip install -r requirements-mcp.txt
+
+python mcp_server.py            # stdio 传输（Claude Desktop 用）
+python mcp_server.py --http     # Streamable HTTP，默认 8000 端口
+```
+
+Claude Desktop 配置（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "smart-dish": {
+      "command": "python",
+      "args": ["D:/code/personalCode/smartDishAgent/mcp_server.py"]
+    }
+  }
+}
+```
+
+MCP 服务只暴露确定性工具（不调 LLM），**不需要 API Key**；入参校验与 Agent 内部共用同一套 Pydantic 模型。
+
+## 语义检索（RAG）
+
+突破关键词匹配的天花板——处理"半个洋葱和一点肉末""冰箱剩的边角料"这类模糊输入：
+
+```bash
+# .env 配置后启用（未配置时自动降级为纯关键词检索，不影响现有功能）
+EMBEDDING_MODEL=text-embedding-3-small
+
+python scripts/build_embeddings.py                    # 增量构建 120 道菜谱向量
+python scripts/build_embeddings.py --query "边角料"   # 试一次语义检索
+python scripts/build_embeddings.py --rebuild          # 换 embedding 模型后重建
+```
+
+实现：菜谱文本（名称+食材+口味+标签+步骤）→ embedding 存 `data/embeddings.db` → 查询时余弦相似度 Top-K。Agent 通过第 6 个工具 `search_recipes_by_description` 调用（system prompt 规则 13：模糊描述或关键词无结果时改用语义检索）。
 
 
 ## License

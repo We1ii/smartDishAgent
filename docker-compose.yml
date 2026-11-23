@@ -1,0 +1,14 @@
+services:
+  smartdish:
+    build: .
+    container_name: smartdish-agent
+    ports:
+      - "8501:8501"
+    # 从宿主目录注入 LLM_API_KEY 等变量（.env 不进镜像，见 .dockerignore）
+    env_file:
+      - .env
+    volumes:
+      # 数据与日志持久化到宿主：容器删了重建对话/菜谱库不丢
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped

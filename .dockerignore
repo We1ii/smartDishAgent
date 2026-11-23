@@ -1,0 +1,24 @@
+# 构建镜像时排除——安全与体积双重考虑
+
+# 绝不进镜像：真实密钥（运行时由 compose env_file 注入）
+.env
+
+# 版本控制与 IDE
+.git
+.gitignore
+.idea
+.vscode
+
+# 运行时产物（compose 挂载宿主目录提供）
+logs/
+data/*.db
+data/*.db-journal
+eval/report*.json
+__pycache__/
+*.pyc
+*.pyo
+
+# 文档与杂项（镜像里用不到）
+*.md
+!README.md
+.mimocode/workflows/

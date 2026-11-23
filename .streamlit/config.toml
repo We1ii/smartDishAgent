@@ -1,0 +1,11 @@
+# Streamlit 容器/服务器配置
+[server]
+headless = true            # 不尝试打开浏览器（容器内无 GUI）
+enableCORS = false
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false   # 关闭遥测
+
+[client]
+displayWideMode = true

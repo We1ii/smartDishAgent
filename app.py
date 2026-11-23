@@ -76,7 +76,7 @@ with st.sidebar:
     st.markdown("## 🍳 功能导航")
     page = st.radio(
         "选择功能",
-        ["🏠 首页", "🤖 AI 助手", "🔍 按食材找菜", "🌶️ 按口味找菜", "📝 生成购物清单", "📖 菜谱大全"],
+        ["🏠 首页", "⚙️ AI 助手", "🔍 按食材找菜", "🌶️ 按口味找菜", "📝 生成购物清单", "📖 菜谱大全", "📈 调用追踪"],
         label_visibility="collapsed"
     )
 
@@ -121,7 +121,7 @@ if page == "🏠 首页":
                     st.caption(f"{' '.join(recipe['taste'])}")
 
 # AI 助手（Agent + 大模型）
-elif page == "🤖 AI 助手":
+elif page == "⚙️ AI 助手":
     from agent import is_configured, run_agent
     from chat_store import (
         new_session_id,
@@ -130,6 +130,7 @@ elif page == "🤖 AI 助手":
         append_message,
         clear_session,
     )
+    from memory_store import list_memories, clear_memories
 
     st.markdown("### 🤖 AI 主厨")
     st.caption("用自然语言和我对话：'我有鸡蛋和番茄能做什么？' / '宫保鸡丁怎么做？' / '帮我列购物清单'")
@@ -153,11 +154,40 @@ elif page == "🤖 AI 助手":
                 if msg.get("caption"):
                     st.caption(msg["caption"])
 
+        # 长期记忆（跨会话，由 AI 通过 save_memory 工具写入）
+        memories = list_memories()
+        if memories:
+            with st.expander(f"🧠 长期记忆（{len(memories)} 条 · 跨会话生效）"):
+                for m in memories:
+                    st.markdown(f"- {m['content']}")
+                if st.button("🗑️ 清空全部记忆"):
+                    clear_memories()
+                    st.rerun()
+
+        # HITL 会话状态：批准/拒绝记录 + 等待确认的任务快照
+        if "approved_tools" not in st.session_state:
+            st.session_state.approved_tools = []
+        if "rejected_tools" not in st.session_state:
+            st.session_state.rejected_tools = []
+        if "await_confirm" not in st.session_state:
+            st.session_state.await_confirm = None
+
         prompt = st.chat_input("试试：我有鸡蛋和番茄，能做什么？")
+
+        # 确定本次要执行的任务：新输入，或批准/拒绝后的任务重放
+        run_prompt, run_history, is_replay = None, None, False
         if prompt:
+            st.session_state.await_confirm = None
             append_message(sid, "user", prompt)
-            with st.chat_message("user"):
-                st.markdown(prompt)
+            run_prompt, run_history = prompt, history
+        elif st.session_state.await_confirm:
+            ctx = st.session_state.await_confirm
+            run_prompt, run_history, is_replay = ctx["prompt"], ctx["history"], True
+
+        if run_prompt:
+            if not is_replay:
+                with st.chat_message("user"):
+                    st.markdown(run_prompt)
 
             with st.chat_message("assistant"):
                 # status 放工具日志；answer_box 在其下方流式吐字；caption_box 放 token 统计
@@ -168,11 +198,19 @@ elif page == "🤖 AI 助手":
                 accumulated = ""
                 stream_started = False
                 answer, usage, is_error = "", None, False
+                pending = None  # 危险工具待确认
 
                 try:
-                    for ev in run_agent(prompt, history=history):
+                    for ev in run_agent(
+                        run_prompt,
+                        history=run_history,
+                        approved_tools=st.session_state.approved_tools,
+                        rejected_tools=st.session_state.rejected_tools,
+                    ):
                         if ev["type"] == "tool":
                             status.write(f"🔧 调用工具 `{ev['name']}` — {ev['brief']}")
+                        elif ev["type"] == "confirm":
+                            pending = ev
                         elif ev["type"] == "delta":
                             accumulated += ev["content"]
                             answer_box.markdown(accumulated + " ▌")
@@ -189,30 +227,54 @@ elif page == "🤖 AI 助手":
 
                 status.update(label="✅ 完成", state="complete", expanded=False)
 
-                # 流中断但已有部分内容时，用已收到的文本兜底
-                if not answer and accumulated:
-                    answer = accumulated
-
-                caption = ""
-                if usage and (usage.get("prompt") or usage.get("completion")):
-                    caption = (
-                        f"🔄 {usage['turns']} 轮 · "
-                        f"tokens {usage['prompt']} prompt + {usage['completion']} completion"
+                if pending:
+                    # Human-in-the-loop：保存任务快照，等用户批准/拒绝后重放
+                    st.session_state.await_confirm = {
+                        "prompt": run_prompt,
+                        "history": run_history,
+                    }
+                    st.warning(
+                        f"⚠️ AI 请求执行危险操作：**{pending['brief']}**"
+                        f"（`{pending['name']}`）——需要你确认"
                     )
-
-                if is_error:
-                    answer_box.error(answer)
-                elif answer:
-                    answer_box.markdown(answer)
-                    if caption:
-                        caption_box.caption(caption)
+                    b1, b2 = st.columns(2)
+                    if b1.button("✅ 批准执行", key=f"approve_{pending['name']}", type="primary"):
+                        if pending["name"] not in st.session_state.approved_tools:
+                            st.session_state.approved_tools.append(pending["name"])
+                        st.rerun()
+                    if b2.button("❌ 拒绝", key=f"reject_{pending['name']}"):
+                        if pending["name"] not in st.session_state.rejected_tools:
+                            st.session_state.rejected_tools.append(pending["name"])
+                        st.rerun()
                 else:
-                    answer = "模型没有返回内容，请重试。"
-                    answer_box.warning(answer)
+                    # 正常完成：清除待确认状态；拒绝记录用完即清（批准记录保留到会话结束）
+                    st.session_state.await_confirm = None
+                    st.session_state.rejected_tools = []
 
-                # 持久化（错误提示不入库，避免污染后续对话上下文）
-                if answer and not is_error:
-                    append_message(sid, "assistant", answer, caption)
+                    # 流中断但已有部分内容时，用已收到的文本兜底
+                    if not answer and accumulated:
+                        answer = accumulated
+
+                    caption = ""
+                    if usage and (usage.get("prompt") or usage.get("completion")):
+                        caption = (
+                            f"🔄 {usage['turns']} 轮 · "
+                            f"tokens {usage['prompt']} prompt + {usage['completion']} completion"
+                        )
+
+                    if is_error:
+                        answer_box.error(answer)
+                    elif answer:
+                        answer_box.markdown(answer)
+                        if caption:
+                            caption_box.caption(caption)
+                    else:
+                        answer = "模型没有返回内容，请重试。"
+                        answer_box.warning(answer)
+
+                    # 持久化（错误提示不入库，避免污染后续对话上下文）
+                    if answer and not is_error:
+                        append_message(sid, "assistant", answer, caption)
 
         if st.button("🗑️ 清空对话"):
             clear_session(sid)
@@ -419,6 +481,61 @@ elif page == "📖 菜谱大全":
             st.markdown("**做法步骤**")
             for i, step in enumerate(recipe["steps"], 1):
                 st.write(f"{i}. {step}")
+
+# 调用追踪（结构化 trace，数据来自 logs/traces.jsonl）
+elif page == "📈 调用追踪":
+    import json as _json
+    import trace_store
+
+    traces = trace_store.tail(30)
+    st.markdown("### 📈 最近调用追踪")
+    st.caption(
+        "每次 Agent 调用一条记录（LLM 轮次 / 工具链 / token / 耗时 / 状态）；"
+        "配置 LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY 并安装 langfuse 后会同时上报 Langfuse"
+    )
+
+    if not traces:
+        st.info("暂无记录——去「AI 助手」聊几句就有了")
+    else:
+        # 汇总条
+        ok_n = sum(1 for t in traces if t.get("status") == "ok")
+        total_tok = sum(
+            (t.get("usage_total") or {}).get("prompt", 0)
+            + (t.get("usage_total") or {}).get("completion", 0)
+            for t in traces
+        )
+        c1, c2, c3 = st.columns(3)
+        c1.metric("最近调用", len(traces))
+        c2.metric("成功率", f"{ok_n}/{len(traces)}")
+        c3.metric("总 tokens", f"{total_tok:,}")
+
+        for t in traces:
+            seq = " → ".join(t.get("tool_sequence") or []) or "（无工具）"
+            u = t.get("usage_total") or {}
+            dur = (t.get("duration_ms") or 0) / 1000
+            status = t.get("status", "?")
+            mark = {"ok": "✅", "error": "❌", "budget": "🛑",
+                    "pending_confirm": "⚠️", "max_turns": "🔁"}.get(status, "•")
+            title = (
+                f"{mark} {str(t.get('started_at', ''))[11:19]} · {status} · {dur:.1f}s · "
+                f"tokens {u.get('prompt', 0)}+{u.get('completion', 0)} · "
+                f"{t.get('user_message', '')[:26]}"
+            )
+            with st.expander(title):
+                st.markdown(f"**工具链**：{seq}")
+                st.markdown(
+                    f"**trace_id** `{t.get('trace_id')}` · **模型** `{t.get('model')}` · "
+                    f"**回答** {t.get('answer_chars', 0)} 字"
+                )
+                if t.get("error"):
+                    st.error(t["error"])
+                st.markdown("**Spans**")
+                for s in t.get("spans", []):
+                    detail = ", ".join(
+                        f"{k}={_json.dumps(v, ensure_ascii=False)}"
+                        for k, v in s.items() if k != "type"
+                    )
+                    st.markdown(f"- `{s.get('type')}` {detail}")
 
 # 页脚
 st.markdown("---")
