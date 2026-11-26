@@ -51,9 +51,17 @@ def main():
 
     if args.query:
         hits = embed_store.semantic_search(args.query, top_k=5)
-        print(f"\n语义检索「{args.query}」Top5：")
+        print(f"\n纯向量检索「{args.query}」Top5：")
         for h in hits:
             print(f"  {h['score']:.4f}  {h['name']}")
+
+        hyb = embed_store.hybrid_search(args.query, top_k=5)
+        print(f"\n混合检索+RRF「{args.query}」({hyb['mode']}) Top5：")
+        for h in hyb["results"]:
+            print(
+                f"  rrf={h['score']:.5f}  bm25_rank={h.get('bm25_rank', '-')}"
+                f"  vec_rank={h.get('vector_rank', '-')}  {h['name']}"
+            )
     return 0
 
 

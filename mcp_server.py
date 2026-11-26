@@ -99,11 +99,19 @@ def forget_memory(fact: str) -> dict:
 
 
 @mcp.tool()
-def search_recipes_by_description(description: str, top_k: int = 10) -> dict:
+def search_recipes_by_description(
+    description: str,
+    category: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    top_k: Optional[int] = None,
+) -> dict:
     """当食材是模糊描述（边角料、半个洋葱、剩的肉末）或关键词搜索无结果时，
-    用自然语言做语义检索，返回最相近的菜谱（需要服务端配置 EMBEDDING_MODEL）。"""
-    return _run("search_recipes_by_description",
-                description=description, top_k=top_k)
+    使用混合检索（BM25 + 语义向量 + RRF 融合重排）返回最相近的菜谱。"""
+    return _run(
+        "search_recipes_by_description",
+        description=description, category=category,
+        difficulty=difficulty, top_k=top_k,
+    )
 
 
 if __name__ == "__main__":

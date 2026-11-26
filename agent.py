@@ -142,10 +142,16 @@ class ForgetArgs(BaseModel):
 
 
 class SemanticArgs(BaseModel):
-    """search_recipes_by_description 的入参"""
+    """search_recipes_by_description 的入参（混合检索：BM25 + 向量 + RRF 重排）"""
     description: str = Field(
         ..., min_length=1, max_length=300,
         description="用自然语言描述你有的食材或想吃的菜，如：半个洋葱和一点肉末这种边角料",
+    )
+    category: Optional[Literal[
+        "家常菜", "川菜", "素菜", "海鲜", "凉菜", "汤类", "主食"
+    ]] = Field(None, description="分类筛选，可选")
+    difficulty: Optional[Literal["简单", "中等", "较难"]] = Field(
+        None, description="难度筛选，可选",
     )
     top_k: int = Field(10, ge=1, le=20, description="返回条数，默认 10，上限 20")
 
@@ -177,7 +183,7 @@ _TOOL_META = {
     ),
     "search_recipes_by_description": (
         "当食材是模糊描述（边角料、半个洋葱、剩的肉末）或 search_recipes 关键词无结果时，"
-        "用自然语言做语义检索，返回最相近的菜谱。",
+        "使用混合检索（BM25 稀疏检索 + 向量语义检索 + RRF 融合重排）返回最相近的菜谱。",
         SemanticArgs,
     ),
 }
@@ -339,34 +345,40 @@ def execute_tool(name, args):
         }
 
     if name == "search_recipes_by_description":
-        if not embed_store.is_enabled():
-            return {
-                "error": "语义检索未启用：请在 .env 配置 EMBEDDING_MODEL"
-                         "（如 text-embedding-3-small，可选 EMBEDDING_BASE_URL / EMBEDDING_API_KEY）",
-                "hint": "本次可改用 search_recipes 按关键词搜索",
-            }
         try:
-            hits = embed_store.semantic_search(
-                args["description"], top_k=args.get("top_k", 10)
+            res = embed_store.hybrid_search(
+                args["description"],
+                top_k=args.get("top_k", 10),
+                category=args.get("category"),
+                difficulty=args.get("difficulty"),
             )
         except Exception as e:
-            get_logger().error("语义检索失败: %s", e)
+            get_logger().error("混合检索失败: %s", e)
             return {
-                "error": f"语义检索失败: {e}",
+                "error": f"混合检索失败: {e}",
                 "hint": "检查 embedding 配置与网络，或改用 search_recipes 关键词搜索",
             }
         by_name = {r["name"]: r for r in recipes}
         brief = []
-        for h in hits:
+        for h in res.get("results", []):
             r = by_name.get(h["name"])
             if not r:
                 continue
-            brief.append({
+            item = {
                 "name": r["name"], "category": r["category"],
                 "difficulty": r["difficulty"], "time": r["time"],
                 "taste": r["taste"], "score": h["score"],
-            })
-        return {"total": len(brief), "recipes": brief, "mode": "semantic"}
+            }
+            if "bm25_rank" in h:
+                item["bm25_rank"] = h["bm25_rank"]
+            if "vector_rank" in h:
+                item["vector_rank"] = h["vector_rank"]
+                item["vector_score"] = h["vector_score"]
+            brief.append(item)
+        out = {"total": len(brief), "recipes": brief, "mode": res.get("mode", "hybrid")}
+        if res.get("warning"):
+            out["warning"] = res["warning"]
+        return out
 
     return {"error": f"未知工具: {name}"}
 
@@ -467,18 +479,27 @@ def _prepare_history(history, client, model, logger):
     return recent, summary
 
 
-def run_agent(user_message, history=None, approved_tools=None, rejected_tools=None):
+def run_agent(
+    user_message,
+    history=None,
+    approved_tools=None,
+    rejected_tools=None,
+    checkpoint=None,
+    decision=None,
+):
     """
     Agent 主循环入口：负责输入清洗、追踪生命周期与异常兜底，实际循环在 _agent_loop。
 
     history: [{"role": "user"|"assistant", "content": str}, ...] 之前的对话
-    approved_tools / rejected_tools: Human-in-the-loop 中用户批准/拒绝过的危险工具名
+    approved_tools / rejected_tools: 兼容旧调用的会话级批准/拒绝列表
+    checkpoint / decision: HITL 断点续跑状态及用户本次确认结果（"approve" | "reject"），
+      恢复时直接从暂停的工具调用继续执行，不重复消耗上一轮 LLM 调用。
     上下文策略：超预算的旧消息自动压缩为摘要；启动时注入长期记忆；
     单次任务 token 超过 LLM_TOKEN_BUDGET 时熔断停止。
     产出事件：
       {"type": "delta", "content"}                                # 流式增量
       {"type": "tool", "name", "args", "brief"}                   # 工具执行
-      {"type": "confirm", "name", "args", "brief"}                # 危险工具待用户批准
+      {"type": "confirm", "name", "args", "brief", "checkpoint"}  # 危险工具待用户批准
       {"type": "answer", "content", "usage": {prompt, completion, turns}}
       {"type": "answer", "content", "error": True}                # 失败/熔断提示
     """
@@ -493,6 +514,7 @@ def run_agent(user_message, history=None, approved_tools=None, rejected_tools=No
         yield from _agent_loop(
             user_message, history, client, model, budget, logger, trace,
             list(approved_tools or []), list(rejected_tools or []),
+            checkpoint=checkpoint, decision=decision,
         )
     except Exception as e:
         trace_store.finish_trace(trace, status="exception", error=e)
@@ -501,19 +523,173 @@ def run_agent(user_message, history=None, approved_tools=None, rejected_tools=No
         trace_store.finish_trace(trace)  # 幂等兜底，任何退出路径都会落盘
 
 
+def _process_tool_batch(
+    pending_calls, messages, trace, logger,
+    approved_tools, rejected_tools,
+    turn, total_prompt, total_completion, summary,
+    first_decision=None,
+):
+    """
+    依次校验、审批并执行一批 tool_calls，把结果追加到 messages。
+    返回 (paused, mem_updated)：paused=True 表示命中危险工具并已产出 confirm 事件。
+    """
+    mem_updated = False
+    for idx, t in enumerate(pending_calls):
+        tool_name = t["name"]
+        call_id = t["id"] or f"call_{idx}"
+
+        # 1) Pydantic 入参校验：非法参数不执行，回填错误让模型自己纠正
+        arg_model = TOOL_ARGS.get(tool_name)
+        try:
+            if arg_model is None:
+                raise ValueError(f"未知工具: {tool_name}")
+            args = arg_model.model_validate_json(t["args"] or "{}").model_dump()
+        except (ValidationError, ValueError) as e:
+            logger.warning("入参校验失败 tool=%s error=%s", tool_name, str(e).replace("\n", " | "))
+            yield {
+                "type": "tool",
+                "name": tool_name,
+                "args": {},
+                "brief": "❌ 入参校验失败，已让模型自动修正",
+            }
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(
+                        {
+                            "error": f"入参校验失败: {e}",
+                            "hint": "请检查参数类型、必填项和取值范围后重新调用该工具",
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            )
+            continue
+
+        # 2) Human-in-the-loop：危险工具必须拿到用户批准才执行
+        if tool_name in DANGEROUS_TOOLS:
+            cur_decision = first_decision if idx == 0 else None
+            is_rejected = (cur_decision == "reject") or (
+                cur_decision is None and tool_name in rejected_tools
+            )
+            is_approved = (cur_decision == "approve") or (
+                cur_decision is None and tool_name in approved_tools
+            )
+
+            if is_rejected:
+                trace_store.add_span(trace, "tool", name=tool_name, ok=False, brief="用户拒绝")
+                yield {
+                    "type": "tool", "name": tool_name, "args": args,
+                    "brief": "❌ 用户已拒绝执行",
+                }
+                messages.append({
+                    "role": "tool", "tool_call_id": call_id,
+                    "content": json.dumps(
+                        {"status": "rejected",
+                         "message": "用户拒绝了该操作，不要重试，直接向用户确认即可"},
+                        ensure_ascii=False,
+                    ),
+                })
+                continue
+
+            if not is_approved:
+                brief = _tool_brief(tool_name, args)
+                trace_store.add_span(trace, "confirm", name=tool_name, brief=brief)
+                trace_store.finish_trace(
+                    trace, status="pending_confirm",
+                    usage={"prompt": total_prompt, "completion": total_completion,
+                           "turns": turn + 1},
+                )
+                ckpt = {
+                    "messages": list(messages),
+                    "pending_calls": list(pending_calls[idx:]),
+                    "turn": turn,
+                    "total_prompt": total_prompt,
+                    "total_completion": total_completion,
+                    "summary": summary,
+                }
+                yield {
+                    "type": "confirm",
+                    "name": tool_name,
+                    "args": args,
+                    "brief": brief,
+                    "checkpoint": ckpt,
+                }
+                return True, mem_updated
+
+        # 3) 执行工具
+        logger.info(
+            "工具调用 tool=%s args=%s",
+            tool_name, json.dumps(args, ensure_ascii=False)[:300],
+        )
+        yield {
+            "type": "tool",
+            "name": tool_name,
+            "args": args,
+            "brief": _tool_brief(tool_name, args),
+        }
+        try:
+            result = execute_tool(tool_name, args)
+        except Exception as e:  # 工具执行失败不让整个对话崩掉
+            logger.error("工具执行异常 tool=%s: %s", tool_name, e)
+            result = {"error": str(e)}
+        trace_store.add_span(
+            trace, "tool", name=tool_name,
+            ok="error" not in result and result.get("status") != "rejected",
+            brief=_tool_brief(tool_name, args),
+        )
+        if tool_name == "save_memory" and "error" not in result:
+            mem_updated = True
+
+        logger.info(
+            "工具结果 tool=%s status=%s",
+            tool_name, "error" if "error" in result else "ok",
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": json.dumps(result, ensure_ascii=False, default=str),
+            }
+        )
+
+    return False, mem_updated
+
+
 def _agent_loop(user_message, history, client, model, budget, logger, trace,
-                approved_tools, rejected_tools):
-    """LLM <-> 工具主循环（流式），事件类型见 run_agent 文档"""
-    hist, summary = _prepare_history(history, client, model, logger)
-    if summary:
-        trace_store.add_span(trace, "summarize", kept=len(hist))
-    messages = [{"role": "system", "content": _build_system(summary)}]
-    messages.extend({"role": m["role"], "content": m["content"]} for m in hist)
-    messages.append({"role": "user", "content": user_message})
+                approved_tools, rejected_tools, checkpoint=None, decision=None):
+    """LLM <-> 工具主循环（流式），支持从 HITL checkpoint 断点续跑"""
+    if checkpoint is not None:
+        summary = checkpoint.get("summary")
+        messages = list(checkpoint["messages"])
+        total_prompt = checkpoint.get("total_prompt", 0)
+        total_completion = checkpoint.get("total_completion", 0)
+        start_turn = checkpoint.get("turn", 0)
+        trace_store.add_span(trace, "resume", turn=start_turn + 1, decision=decision)
 
-    total_prompt = total_completion = 0
+        paused, mem_updated = yield from _process_tool_batch(
+            checkpoint.get("pending_calls", []), messages, trace, logger,
+            approved_tools, rejected_tools,
+            start_turn, total_prompt, total_completion, summary,
+            first_decision=decision,
+        )
+        if paused:
+            return
+        if mem_updated:
+            messages[0]["content"] = _build_system(summary)
+        loop_start = start_turn + 1
+    else:
+        hist, summary = _prepare_history(history, client, model, logger)
+        if summary:
+            trace_store.add_span(trace, "summarize", kept=len(hist))
+        messages = [{"role": "system", "content": _build_system(summary)}]
+        messages.extend({"role": m["role"], "content": m["content"]} for m in hist)
+        messages.append({"role": "user", "content": user_message})
+        total_prompt = total_completion = 0
+        loop_start = 0
 
-    for turn in range(MAX_TURNS):
+    for turn in range(loop_start, MAX_TURNS):
         # token 预算熔断：仅在开启新一轮（继续调工具）前检查，最终回答不受影响
         if turn > 0 and budget > 0 and (total_prompt + total_completion) >= budget:
             used = total_prompt + total_completion
@@ -649,123 +825,35 @@ def _agent_loop(user_message, history, client, model, budget, logger, trace,
             yield {"type": "answer", "content": full_content, "usage": usage_out}
             return
 
-        # ---- 工具轮：回填 assistant（含聚合后的 tool_calls）----
+        # ---- 工具轮：归一化 call_id，回填 assistant，再逐个校验与执行 ----
+        for i, t in enumerate(tool_calls):
+            if not t.get("id"):
+                t["id"] = f"call_{i}"
         messages.append(
             {
                 "role": "assistant",
                 "content": full_content or None,
                 "tool_calls": [
                     {
-                        "id": t["id"] or f"call_{i}",
+                        "id": t["id"],
                         "type": "function",
                         "function": {
                             "name": t["name"],
                             "arguments": t["args"] or "{}",
                         },
                     }
-                    for i, t in enumerate(tool_calls)
+                    for t in tool_calls
                 ],
             }
         )
 
-        mem_updated = False
-        for i, t in enumerate(tool_calls):
-            tool_name = t["name"]
-            call_id = t["id"] or f"call_{i}"
-
-            # 1) Pydantic 入参校验：非法参数不执行，回填错误让模型自己纠正
-            arg_model = TOOL_ARGS.get(tool_name)
-            try:
-                if arg_model is None:
-                    raise ValueError(f"未知工具: {tool_name}")
-                args = arg_model.model_validate_json(t["args"] or "{}").model_dump()
-            except (ValidationError, ValueError) as e:
-                logger.warning("入参校验失败 tool=%s error=%s", tool_name, str(e).replace("\n", " | "))
-                yield {
-                    "type": "tool",
-                    "name": tool_name,
-                    "args": {},
-                    "brief": "❌ 入参校验失败，已让模型自动修正",
-                }
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": json.dumps(
-                            {
-                                "error": f"入参校验失败: {e}",
-                                "hint": "请检查参数类型、必填项和取值范围后重新调用该工具",
-                            },
-                            ensure_ascii=False,
-                        ),
-                    }
-                )
-                continue
-
-            # 2) Human-in-the-loop：危险工具必须拿到用户批准才执行
-            if tool_name in DANGEROUS_TOOLS:
-                if tool_name in rejected_tools:
-                    trace_store.add_span(trace, "tool", name=tool_name, ok=False, brief="用户拒绝")
-                    yield {
-                        "type": "tool", "name": tool_name, "args": args,
-                        "brief": "❌ 用户已拒绝执行",
-                    }
-                    messages.append({
-                        "role": "tool", "tool_call_id": call_id,
-                        "content": json.dumps(
-                            {"status": "rejected",
-                             "message": "用户拒绝了该操作，不要重试，直接向用户确认即可"},
-                            ensure_ascii=False,
-                        ),
-                    })
-                    continue
-                if tool_name not in approved_tools:
-                    brief = _tool_brief(tool_name, args)
-                    trace_store.add_span(trace, "confirm", name=tool_name, brief=brief)
-                    trace_store.finish_trace(
-                        trace, status="pending_confirm",
-                        usage={"prompt": total_prompt, "completion": total_completion,
-                               "turns": turn + 1},
-                    )
-                    yield {"type": "confirm", "name": tool_name, "args": args, "brief": brief}
-                    return  # 停在这里等用户批准/拒绝后重放本次任务
-                # 已批准 → 继续正常执行
-
-            # 3) 执行工具
-            logger.info(
-                "工具调用 tool=%s args=%s",
-                tool_name, json.dumps(args, ensure_ascii=False)[:300],
-            )
-            yield {
-                "type": "tool",
-                "name": tool_name,
-                "args": args,
-                "brief": _tool_brief(tool_name, args),
-            }
-            try:
-                result = execute_tool(tool_name, args)
-            except Exception as e:  # 工具执行失败不让整个对话崩掉
-                logger.error("工具执行异常 tool=%s: %s", tool_name, e)
-                result = {"error": str(e)}
-            trace_store.add_span(
-                trace, "tool", name=tool_name,
-                ok="error" not in result and result.get("status") != "rejected",
-                brief=_tool_brief(tool_name, args),
-            )
-            if tool_name == "save_memory" and "error" not in result:
-                mem_updated = True
-
-            logger.info(
-                "工具结果 tool=%s status=%s",
-                tool_name, "error" if "error" in result else "ok",
-            )
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": json.dumps(result, ensure_ascii=False, default=str),
-                }
-            )
+        paused, mem_updated = yield from _process_tool_batch(
+            tool_calls, messages, trace, logger,
+            approved_tools, rejected_tools,
+            turn, total_prompt, total_completion, summary,
+        )
+        if paused:
+            return
 
         # 记忆有更新 → 刷新 system，本轮后续即可感知新记忆
         if mem_updated:

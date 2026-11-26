@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime
 
@@ -134,7 +135,7 @@ def evaluate(case, events, seconds=0.0):
         "pass": not reasons,
         "reasons": reasons,
         "tools": tools_called,
-        "answer": answer[:300],
+        "answer": answer[:1500],
         "seconds": round(seconds, 2),
         "usage": usage,
         "checks": checks,
@@ -308,6 +309,11 @@ class MockLLM:
         args = {}
         if found_ings:
             args["ingredients"] = found_ings
+        elif "我有" in text and not (found_tastes or category or difficulty):
+            # 未命中词表的生僻食材，原样传给工具以便触发"未找到"分支
+            raw_ing = re.sub(r"^.*我有|[，,。？！?].*$", "", text).strip()
+            if raw_ing:
+                args["ingredients"] = [raw_ing]
         if found_tastes:
             args["tastes"] = found_tastes
         if category:
@@ -382,6 +388,7 @@ class MockLLM:
 def _install_mock():
     mock = MockLLM()
     agent._get_client = lambda: mock
+    agent.embed_store.is_enabled = lambda: False
 
 
 # ============================================================
@@ -501,27 +508,34 @@ def main():
     model = os.getenv("LLM_MODEL") or agent.DEFAULT_MODEL
     print(f"运行 {len(cases)} 条用例 | 模式: {mode} | 模型: {model}\n")
 
-    results = []
-    for case in cases:
+    # 隔离长期记忆库：避免宿主机历史记忆污染评测，也不把评测记忆写进用户库
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        orig_mem_db = agent.memory_store.DB_PATH
+        agent.memory_store.DB_PATH = os.path.join(tmp_dir, "eval_memory.db")
         try:
-            r = run_case(case)
-        except Exception as e:  # 单条失败不影响整体
-            r = {"id": case["id"], "pass": False, "reasons": [f"异常: {e}"],
-                 "tools": [], "answer": "", "seconds": 0.0, "usage": None,
-                 "checks": {"tool": [0, 0], "args": [0, 0], "answer": [0, 0]},
-                 "error": True}
-        results.append(r)
-        mark = "✅" if r["pass"] else "❌"
-        print(f"{mark} {r['id']} ({r['seconds']}s) tools={r['tools'] or '无'}")
-        for reason in r["reasons"]:
-            print(f"     ↳ {reason}")
-        if args.judge and not r.get("error") and r.get("answer"):
-            r["judge"] = judge_one(case, r)
-            j = r["judge"]
-            if j.get("score"):
-                print(f"     🎯 judge {j['score']}/5 — {j['reason']}")
-            else:
-                print(f"     🎯 judge 失败 — {j['reason']}")
+            results = []
+            for case in cases:
+                try:
+                    r = run_case(case)
+                except Exception as e:  # 单条失败不影响整体
+                    r = {"id": case["id"], "pass": False, "reasons": [f"异常: {e}"],
+                         "tools": [], "answer": "", "seconds": 0.0, "usage": None,
+                         "checks": {"tool": [0, 0], "args": [0, 0], "answer": [0, 0]},
+                         "error": True}
+                results.append(r)
+                mark = "✅" if r["pass"] else "❌"
+                print(f"{mark} {r['id']} ({r['seconds']}s) tools={r['tools'] or '无'}")
+                for reason in r["reasons"]:
+                    print(f"     ↳ {reason}")
+                if args.judge and not r.get("error") and r.get("answer"):
+                    r["judge"] = judge_one(case, r)
+                    j = r["judge"]
+                    if j.get("score"):
+                        print(f"     🎯 judge {j['score']}/5 — {j['reason']}")
+                    else:
+                        print(f"     🎯 judge 失败 — {j['reason']}")
+        finally:
+            agent.memory_store.DB_PATH = orig_mem_db
 
     summary = aggregate(results)
     report = {

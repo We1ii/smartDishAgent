@@ -7,6 +7,7 @@ from core import (
     get_category,
     format_ingredients,
 )
+from recipe_store import KNOWN_CATEGORIES
 
 # 页面配置
 st.set_page_config(
@@ -164,34 +165,63 @@ elif page == "⚙️ AI 助手":
                     clear_memories()
                     st.rerun()
 
-        # HITL 会话状态：批准/拒绝记录 + 等待确认的任务快照
-        if "approved_tools" not in st.session_state:
-            st.session_state.approved_tools = []
-        if "rejected_tools" not in st.session_state:
-            st.session_state.rejected_tools = []
+        # HITL 会话状态：挂起的断点（checkpoint）与用户本次确认动作
         if "await_confirm" not in st.session_state:
             st.session_state.await_confirm = None
+        if "confirm_decision" not in st.session_state:
+            st.session_state.confirm_decision = None
 
         prompt = st.chat_input("试试：我有鸡蛋和番茄，能做什么？")
 
-        # 确定本次要执行的任务：新输入，或批准/拒绝后的任务重放
-        run_prompt, run_history, is_replay = None, None, False
+        # 确定本次要执行的任务：新输入，或用户点击批准/拒绝后的断点续跑
+        run_prompt, run_history, run_checkpoint, run_decision, is_resume = (
+            None, None, None, None, False
+        )
+        prior_tools = []
         if prompt:
             st.session_state.await_confirm = None
+            st.session_state.confirm_decision = None
             append_message(sid, "user", prompt)
             run_prompt, run_history = prompt, history
-        elif st.session_state.await_confirm:
+        elif st.session_state.await_confirm and st.session_state.confirm_decision:
             ctx = st.session_state.await_confirm
-            run_prompt, run_history, is_replay = ctx["prompt"], ctx["history"], True
+            run_prompt = ctx["prompt"]
+            run_checkpoint = ctx["pending"]["checkpoint"]
+            run_decision = st.session_state.confirm_decision
+            prior_tools = ctx.get("prior_tools", [])
+            st.session_state.confirm_decision = None
+            is_resume = True
+
+        # 待确认状态（尚未点击批准/拒绝）：直接从断点渲染确认卡片，不重复调 LLM
+        if not run_prompt and st.session_state.await_confirm:
+            ctx = st.session_state.await_confirm
+            pending = ctx["pending"]
+            with st.chat_message("assistant"):
+                with st.status("⏸️ 等待用户确认...", expanded=True):
+                    for line in ctx.get("prior_tools", []):
+                        st.write(line)
+                st.warning(
+                    f"⚠️ AI 请求执行危险操作：**{pending['brief']}**"
+                    f"（`{pending['name']}`）——需要你确认"
+                )
+                b1, b2 = st.columns(2)
+                if b1.button("✅ 批准执行", key=f"approve_{pending['name']}", type="primary"):
+                    st.session_state.confirm_decision = "approve"
+                    st.rerun()
+                if b2.button("❌ 拒绝", key=f"reject_{pending['name']}"):
+                    st.session_state.confirm_decision = "reject"
+                    st.rerun()
 
         if run_prompt:
-            if not is_replay:
+            if not is_resume:
                 with st.chat_message("user"):
                     st.markdown(run_prompt)
 
             with st.chat_message("assistant"):
                 # status 放工具日志；answer_box 在其下方流式吐字；caption_box 放 token 统计
                 status = st.status("🍳 AI 主厨思考中...", expanded=True)
+                for line in prior_tools:
+                    status.write(line)
                 answer_box = st.empty()
                 caption_box = st.empty()
 
@@ -199,16 +229,19 @@ elif page == "⚙️ AI 助手":
                 stream_started = False
                 answer, usage, is_error = "", None, False
                 pending = None  # 危险工具待确认
+                tool_logs = list(prior_tools)
 
                 try:
                     for ev in run_agent(
                         run_prompt,
                         history=run_history,
-                        approved_tools=st.session_state.approved_tools,
-                        rejected_tools=st.session_state.rejected_tools,
+                        checkpoint=run_checkpoint,
+                        decision=run_decision,
                     ):
                         if ev["type"] == "tool":
-                            status.write(f"🔧 调用工具 `{ev['name']}` — {ev['brief']}")
+                            line = f"🔧 调用工具 `{ev['name']}` — {ev['brief']}"
+                            tool_logs.append(line)
+                            status.write(line)
                         elif ev["type"] == "confirm":
                             pending = ev
                         elif ev["type"] == "delta":
@@ -225,31 +258,17 @@ elif page == "⚙️ AI 助手":
                 except Exception as e:
                     answer, is_error = f"⚠️ 调用出错：{e}", True
 
-                status.update(label="✅ 完成", state="complete", expanded=False)
-
                 if pending:
-                    # Human-in-the-loop：保存任务快照，等用户批准/拒绝后重放
+                    # Human-in-the-loop：保存 checkpoint，立刻切到待确认渲染分支
                     st.session_state.await_confirm = {
                         "prompt": run_prompt,
-                        "history": run_history,
+                        "pending": pending,
+                        "prior_tools": tool_logs,
                     }
-                    st.warning(
-                        f"⚠️ AI 请求执行危险操作：**{pending['brief']}**"
-                        f"（`{pending['name']}`）——需要你确认"
-                    )
-                    b1, b2 = st.columns(2)
-                    if b1.button("✅ 批准执行", key=f"approve_{pending['name']}", type="primary"):
-                        if pending["name"] not in st.session_state.approved_tools:
-                            st.session_state.approved_tools.append(pending["name"])
-                        st.rerun()
-                    if b2.button("❌ 拒绝", key=f"reject_{pending['name']}"):
-                        if pending["name"] not in st.session_state.rejected_tools:
-                            st.session_state.rejected_tools.append(pending["name"])
-                        st.rerun()
+                    st.rerun()
                 else:
-                    # 正常完成：清除待确认状态；拒绝记录用完即清（批准记录保留到会话结束）
+                    status.update(label="✅ 完成", state="complete", expanded=False)
                     st.session_state.await_confirm = None
-                    st.session_state.rejected_tools = []
 
                     # 流中断但已有部分内容时，用已收到的文本兜底
                     if not answer and accumulated:
@@ -349,7 +368,7 @@ elif page == "🌶️ 按口味找菜":
     # 额外筛选
     col1, col2, col3 = st.columns(3)
     with col1:
-        filter_category = st.selectbox("筛选分类", ["不限", "家常菜", "川菜", "素菜", "海鲜", "凉菜", "汤类", "主食"])
+        filter_category = st.selectbox("筛选分类", ["不限"] + KNOWN_CATEGORIES)
     with col2:
         filter_difficulty = st.selectbox("筛选难度", ["不限", "简单", "中等", "较难"])
     with col3:
@@ -449,7 +468,7 @@ elif page == "📖 菜谱大全":
     # 筛选
     col1, col2, col3 = st.columns(3)
     with col1:
-        filter_category = st.selectbox("筛选分类", ["全部"] + list(categories.keys()) + ["家常菜", "川菜", "素菜", "海鲜", "凉菜", "汤类", "主食"])
+        filter_category = st.selectbox("筛选分类", ["全部"] + KNOWN_CATEGORIES)
     with col2:
         filter_difficulty = st.selectbox("筛选难度", ["全部", "简单", "中等", "较难"])
     with col3:
@@ -540,8 +559,8 @@ elif page == "📈 调用追踪":
 # 页脚
 st.markdown("---")
 st.markdown(
-    '<div style="text-align: center; color: #999; font-size: 0.8rem;">'
-    '智能菜谱助手 v1.0 | 收录 20 道精选家常菜'
-    '</div>',
+    f'<div style="text-align: center; color: #999; font-size: 0.8rem;">'
+    f'智能菜谱助手 | 收录 {len(recipes)} 道精选菜谱'
+    f'</div>',
     unsafe_allow_html=True
 )

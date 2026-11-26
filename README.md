@@ -83,14 +83,15 @@ EMBEDDING_API_KEY=...                        # 可选：默认复用 LLM_API_KEY
 |------|------|
 | `core.py` | 数据加载与匹配逻辑（Web / Agent 共用），用量合并 |
 | `recipe_store.py` | 菜谱存储层：SQLite 主库 + 种子 JSON 导入 + Pydantic 校验 |
-| `agent.py` | LLM 主循环：流式 + 入参校验 + 上下文压缩 + token 熔断 + HITL 审批 + 注入防护 |
+| `agent.py` | LLM 主循环：流式 + 入参校验自纠错 + 上下文压缩 + token 熔断 + Checkpoint HITL 审批 + 注入防护 |
 | `llm_utils.py` | 调用基础设施：指数退避重试、错误分类、结构化日志（写 `logs/agent.log`） |
 | `trace_store.py` | 结构化追踪：每次调用写 `logs/traces.jsonl`，可选上报 Langfuse |
 | `chat_store.py` | 会话持久化：SQLite 存对话历史（`data/chat.db`，刷新不丢） |
 | `memory_store.py` | 长期记忆：跨会话记住用户偏好（`data/memory.db`，AI 页面可查看/清空） |
-| `embed_store.py` | 语义检索：菜谱 embedding 构建与余弦相似度搜索（`data/embeddings.db`） |
-| `mcp_server.py` | MCP Server：把工具暴露为标准 Model Context Protocol 服务 |
+| `embed_store.py` | 混合检索：BM25 稀疏检索 + 向量语义检索 + RRF 融合重排（`data/embeddings.db`） |
+| `mcp_server.py` | MCP Server：把 6 个工具暴露为标准 Model Context Protocol 服务 |
 | `app.py` | Streamlit 界面：AI 聊天页 + 调用追踪页 |
+| `tests/` | `pytest` 单元测试集：覆盖规则引擎、SQLite 存储、校验自愈、HITL 断点续跑与混合检索 |
 
 
 ## 使用示例
@@ -255,20 +256,26 @@ Claude Desktop 配置（`claude_desktop_config.json`）：
 
 MCP 服务只暴露确定性工具（不调 LLM），**不需要 API Key**；入参校验与 Agent 内部共用同一套 Pydantic 模型。
 
-## 语义检索（RAG）
+## 混合检索（BM25 + 向量 + RRF 重排）
 
 突破关键词匹配的天花板——处理"半个洋葱和一点肉末""冰箱剩的边角料"这类模糊输入：
 
 ```bash
-# .env 配置后启用（未配置时自动降级为纯关键词检索，不影响现有功能）
+# .env 配置后启用向量通道（未配置或不可用时自动降级为纯 BM25，不影响主流程）
 EMBEDDING_MODEL=text-embedding-3-small
 
 python scripts/build_embeddings.py                    # 增量构建 120 道菜谱向量
-python scripts/build_embeddings.py --query "边角料"   # 试一次语义检索
+python scripts/build_embeddings.py --query "边角料"   # 对比纯向量与混合检索+RRF 效果
 python scripts/build_embeddings.py --rebuild          # 换 embedding 模型后重建
 ```
 
-实现：菜谱文本（名称+食材+口味+标签+步骤）→ embedding 存 `data/embeddings.db` → 查询时余弦相似度 Top-K。Agent 通过第 6 个工具 `search_recipes_by_description` 调用（system prompt 规则 13：模糊描述或关键词无结果时改用语义检索）。
+实现：菜谱文本（名称+食材+口味+标签+步骤）→ embedding 存 `data/embeddings.db`；查询时并行走 **Okapi BM25 稀疏检索** 与 **余弦稠密向量检索**，再通过 **RRF（Reciprocal Rank Fusion）** 融合重排，并支持分类/难度硬过滤。Agent 通过工具 `search_recipes_by_description` 调用。
+
+## 单元测试
+
+```bash
+python -m pytest -v
+```
 
 
 ## License
